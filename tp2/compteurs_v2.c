@@ -68,57 +68,95 @@ void detruire_fenetres() {
 	delwin(fen_c3);
 	delwin(fen_boutons);
 }
-pthread_t mutex_affichage;
-pthread_t mutex;
-pthread_cond_t cond;
-int condition = 0; // 1 pour exécuter, 0 pour suspendre
+pthread_mutex_t mutex_affichage = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+// pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+pthread_cond_t cond1 = PTHREAD_COND_INITIALIZER;
+pthread_cond_t cond2 = PTHREAD_COND_INITIALIZER;
+pthread_cond_t cond3 = PTHREAD_COND_INITIALIZER;
+// int condition = 0;
+int condition1 = 0;
+int condition2 = 0;
+int condition3 = 0;
 struct timespec temps_sleep = {
 				.tv_sec = 0,
 				.tv_nsec = 500000000
 			};
-void* incrementer1(void *args) {
-	(void)args; // Suppress unused parameter warning
-	while (1) {
-		pthread_mutex_lock(&mutex);
-		while (condition == 0) {
-			pthread_cond_wait(&cond, &mutex);
-		}
-		pthread_mutex_unlock(&mutex);
 
-		for (long unsigned int i = 0; i < 60; ++i) {
-			pthread_mutex_lock(&mutex_affichage);
-			mvwprintw(fen_c1, 1, 12, "%zu", i);
-			wrefresh(fen_c1);
-			pthread_mutex_unlock(&mutex_affichage);
-			nanosleep(&temps_sleep, NULL);
-		}
-		break; // Exit the loop after counting to 60
-	}
-	return NULL;
+void* incrementer1(void *args) {
+    (void)args;
+
+    for (long unsigned int i = 0; i < 60; ++i) {
+
+        pthread_mutex_lock(&mutex);
+
+        while (condition1 == 0) {
+            pthread_cond_wait(&cond1, &mutex);
+        }
+
+        pthread_mutex_unlock(&mutex);
+
+        pthread_mutex_lock(&mutex_affichage);
+
+        mvwprintw(fen_c1, 1, 12, "%zu", i);
+        wrefresh(fen_c1);
+
+        pthread_mutex_unlock(&mutex_affichage);
+
+        nanosleep(&temps_sleep, NULL);
+    }
+
+    return NULL;
 }
+
 
 void* incrementer2(void *args) {
 	(void)args; // Suppress unused parameter warning
-	for (long unsigned int i = 0; i < 60; ++i) {
-		pthread_mutex_lock(&mutex_affichage);
-		mvwprintw(fen_c2, 1, 12, "%zu", i);
-		wrefresh(fen_c2);
-		pthread_mutex_unlock(&mutex_affichage);
-		nanosleep(&temps_sleep, NULL);
-	}
-	return NULL;
+    for (long unsigned int i = 0; i < 60; ++i) {
+
+        pthread_mutex_lock(&mutex);
+
+        while (condition2 == 0) {
+            pthread_cond_wait(&cond2, &mutex);
+        }
+
+        pthread_mutex_unlock(&mutex);
+
+        pthread_mutex_lock(&mutex_affichage);
+
+        mvwprintw(fen_c2, 1, 12, "%zu", i);
+        wrefresh(fen_c2);
+
+        pthread_mutex_unlock(&mutex_affichage);
+
+        nanosleep(&temps_sleep, NULL);
+    }
+
+    return NULL;
 }
 void* incrementer3(void *args) {
 	(void)args; // Suppress unused parameter warning
-	for (long unsigned int i = 0; i < 60; ++i) {
-		pthread_mutex_lock(&mutex_affichage);
-		mvwprintw(fen_c3, 1, 12, "%zu", i);
-		wrefresh(fen_c3);
-		pthread_mutex_unlock(&mutex_affichage);
-		nanosleep(&temps_sleep, NULL);
-	}
+    for (long unsigned int i = 0; i < 60; ++i) {
 
-	return NULL;
+        pthread_mutex_lock(&mutex);
+
+        while (condition3 == 0) {
+            pthread_cond_wait(&cond3, &mutex);
+        }
+
+        pthread_mutex_unlock(&mutex);
+
+        pthread_mutex_lock(&mutex_affichage);
+
+        mvwprintw(fen_c3, 1, 12, "%zu", i);
+        wrefresh(fen_c3);
+
+        pthread_mutex_unlock(&mutex_affichage);
+
+        nanosleep(&temps_sleep, NULL);
+    }
+
+    return NULL;
 }
 	
 int main() {
@@ -149,46 +187,132 @@ int main() {
 			case KEY_MOUSE :
 				if (getmouse(&event) == OK) {
 					if (event.y == 6 && event.x >= 31 && event.x <= 38) {
+						pthread_mutex_lock(&mutex);
+
+						// condition = 1;
+						condition1 = 1;
+						condition2 = 1;
+						condition3 = 1;
+						// pthread_cond_signal(&cond); si je veux reveiller un seul threads ce dernier suffit sinon
+						// pthread_cond_broadcast(&cond);
+						pthread_cond_signal(&cond1);
+						pthread_cond_signal(&cond2);
+						pthread_cond_signal(&cond3);
+
+						pthread_mutex_unlock(&mutex);
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c1, 2, 8, "Execution");
 						mvwprintw(fen_c2, 2, 8, "Execution");
 						mvwprintw(fen_c3, 2, 8, "Execution");
 						wrefresh(fen_c1);
 						wrefresh(fen_c2);
 						wrefresh(fen_c3);
+						pthread_mutex_unlock(&mutex_affichage);
 					}
 					else if (event.y == 8 && event.x >= 31 && event.x <= 39) {
+						pthread_mutex_lock(&mutex);
+
+						// condition = 0;
+						condition1 = 0;
+						condition2 = 0;
+						condition3 = 0;
+						// pthread_cond_signal(&cond);
+						pthread_cond_signal(&cond1);
+						pthread_cond_signal(&cond2);
+						pthread_cond_signal(&cond3);
+						pthread_mutex_unlock(&mutex);
+
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c1, 2, 8, "  Pause  ");
 						mvwprintw(fen_c2, 2, 8, "  Pause  ");
 						mvwprintw(fen_c3, 2, 8, "  Pause  ");
 						wrefresh(fen_c1);
 						wrefresh(fen_c2);
 						wrefresh(fen_c3);
+
+						pthread_mutex_unlock(&mutex_affichage);
 					}
 					else if (event.y == 10 && event.x >= 3 && event.x <= 21) {
-						condition = 1; // Exécuter compteur 1
-						pthread_cond_signal(&cond);
+						pthread_mutex_lock(&mutex);
+
+						condition1 = 1;
+						pthread_cond_signal(&cond1);
+
+						pthread_mutex_unlock(&mutex);
+
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c1, 2, 8, "Execution");
 						wrefresh(fen_c1);
+
+						pthread_mutex_unlock(&mutex_affichage);
 					}
 					else if (event.y == 10 && event.x >= 27 && event.x <= 45) {
+						pthread_mutex_lock(&mutex);
+
+						condition2 = 1;
+						pthread_cond_signal(&cond2);
+
+						pthread_mutex_unlock(&mutex);
+
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c2, 2, 8, "Execution");
 						wrefresh(fen_c2);
+						pthread_mutex_unlock(&mutex_affichage);
 					}
 					else if (event.y == 10 && event.x >= 51 && event.x <= 69) {
+						pthread_mutex_lock(&mutex);
+
+						condition3 = 1;
+						pthread_cond_signal(&cond3);
+
+						pthread_mutex_unlock(&mutex);
+
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c3, 2, 8, "Execution");
 						wrefresh(fen_c3);
+						pthread_mutex_unlock(&mutex_affichage);
 					} 
 					else if (event.y == 12 && event.x >= 3 && event.x <= 22) {
+						pthread_mutex_lock(&mutex);
+
+						condition1 = 0;
+						pthread_cond_signal(&cond1);
+						
+
+						pthread_mutex_unlock(&mutex);
+
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c1, 2, 8, "  Pause  ");
 						wrefresh(fen_c1);
+
+						pthread_mutex_unlock(&mutex_affichage);
 					}
 					else if (event.y == 12 && event.x >= 27 && event.x <= 46) {
+						pthread_mutex_lock(&mutex);
+
+						condition2 = 0;
+						pthread_cond_signal(&cond2);
+
+						pthread_mutex_unlock(&mutex);
+
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c2, 2, 8, "  Pause  ");
 						wrefresh(fen_c2);
+						pthread_mutex_unlock(&mutex_affichage);
 					}
 					else if (event.y == 12 && event.x >= 51 && event.x <= 70) {
+						pthread_mutex_lock(&mutex);
+
+						condition3 = 1;
+						pthread_cond_signal(&cond3);
+
+						pthread_mutex_unlock(&mutex);
+
+						pthread_mutex_lock(&mutex_affichage);
 						mvwprintw(fen_c3, 2, 8, "  Pause  ");
 						wrefresh(fen_c3);
+
+						pthread_mutex_unlock(&mutex_affichage);
 					}
 				}
 			break;

@@ -75,7 +75,7 @@ int main(int argc, char *argv[]) {
     }
     printf("Somme totale = %d\n", somme);
 
-    free(tab);
+    free(tableau);
     
     return EXIT_SUCCESS;
 }

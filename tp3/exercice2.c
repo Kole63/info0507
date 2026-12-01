@@ -64,7 +64,7 @@ int main() {
         return EXIT_FAILURE;
     }
     gsl_rng_set(r, time(NULL));
-
+        
 	mat_stockage = malloc(sizeof(int[M * N]));
 	mat = malloc(sizeof(int *[M]));
 	vec = malloc(sizeof(int[N]));

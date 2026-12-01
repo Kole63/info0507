@@ -1,424 +1,397 @@
+/*
+ * Produit matrice-vecteur multithread avec affichage ncurses.
+ *
+ * Compilation :
+ *   gcc -Wall -Wextra -o matvec matvec_ncurses.c -lgsl -lgslcblas -lncurses -lpthread -lm
+ *
+ * Utilisation :
+ *   ./matvec [M N p x delai_ms]
+ *     M, N      : dimensions de la matrice (M lignes, N colonnes), vec a N elements
+ *     p         : nombre de threads de calcul (1 <= p <= M)
+ *     x         : l'affichage est mis a jour tous les x elements calcules
+ *     delai_ms  : delai artificiel par element (pour voir l'evolution a l'ecran)
+ *
+ * Architecture :
+ *   - p threads de calcul : chacun traite un bloc de lignes. Une ligne est
+ *     calculee dans une variable LOCALE, puis publiee en une seule fois sous
+ *     verrou : on ne peut donc jamais afficher de valeur partielle.
+ *   - 1 thread d'affichage : seul thread qui appelle ncurses (ncurses n'est pas
+ *     thread-safe). Il dort sur une variable de condition. Le thread qui calcule
+ *     le x-ieme element depuis la derniere mise a jour le reveille.
+ *   - Le thread d'affichage copie le vecteur sous verrou (copie rapide), puis
+ *     dessine HORS verrou : les calculs continuent pendant l'affichage.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
 #include <errno.h>
-#include <limits.h>
+#include <gsl/gsl_rng.h>
 #include <ncurses.h>
 #include <pthread.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <gsl/gsl_rng.h>
+#include <unistd.h>
 
-int **mat;
-int *mat_stockage;
-int *vec;
-int *vec_resultat;
+/* Valeurs par defaut (modifiables en ligne de commande) */
+#define M_DEFAUT      20
+#define N_DEFAUT      20
+#define P_DEFAUT      7
+#define X_DEFAUT      2
+#define DELAI_DEFAUT  1000   /* ms par element calcule */
 
-static int m;
-static int n;
-static int intervalle_affichage;
-static int valeurs_calculees;
-static int demandes_affichage;
-static int affichages_effectues;
-static int prochain_seuil;
-static int nombre_affichages;
-static int demarrer_calcul;
-static int annuler_calcul;
-static int erreur_affichage;
-static int *instantanes;
+#define ECART         5     /* colonnes entre deux fenetres (" x ", " = ") */
+#define NON_CALCULE   (-1)
 
-static pthread_mutex_t mutex_etat = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t changement_etat = PTHREAD_COND_INITIALIZER;
+static int M = M_DEFAUT, N = N_DEFAUT, P = P_DEFAUT, X = X_DEFAUT;
+static int DELAI_MS = DELAI_DEFAUT;
 
-static WINDOW *fenetre_matrice;
-static WINDOW *fenetre_vecteur;
-static WINDOW *fenetre_resultat;
+static int **mat;
+static int *mat_stockage;
+static int *vec;
+static int *vec_resultat;
+
+/* ---- Etat partage, protege par `verrou` ---- */
+static pthread_mutex_t verrou = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond_maj = PTHREAD_COND_INITIALIZER;
+static int nb_calcules = 0;     /* elements calcules au total */
+static int nb_depuis_maj = 0;   /* elements calcules depuis la derniere mise a jour */
+static int maj_demandee = 0;    /* un thread de calcul demande un rafraichissement */
+static int arret = 0;           /* arret anticipe (erreur de creation de thread) */
 
 typedef struct {
-    int debut;
-    int taille;
-} DonneesThread;
+    int debut;   /* premiere ligne (incluse) */
+    int fin;     /* derniere ligne (exclue)  */
+} ThreadData;
 
-static int lire_entier_positif(const char *texte, int *valeur) {
-    char *fin;
-    errno = 0;
-    long resultat = strtol(texte, &fin, 10);
-    if (errno != 0 || texte[0] == '\0' || *fin != '\0' ||
-        resultat < 1 || resultat > INT_MAX)
-        return 0;
-    *valeur = (int)resultat;
+/* ------------------------------------------------------------------ */
+/*                           Thread de calcul                          */
+/* ------------------------------------------------------------------ */
+
+static void *calcul_bloc(void *args) {
+    ThreadData *data = (ThreadData *)args;
+
+    for (int i = data->debut; i < data->fin; ++i) {
+        /* Calcul dans une variable locale : jamais de valeur partielle visible. */
+        int somme = 0;
+        for (int j = 0; j < N; ++j)
+            somme += mat[i][j] * vec[j];
+
+        struct timespec delai = { DELAI_MS / 1000, (long)(DELAI_MS % 1000) * 1000000L };
+        nanosleep(&delai, NULL);               /* simule un calcul couteux */
+
+        /* Publication atomique de l'element termine. */
+        pthread_mutex_lock(&verrou);
+        vec_resultat[i] = somme;
+        ++nb_calcules;
+        ++nb_depuis_maj;
+        /* Le thread qui termine le x-ieme element demande la mise a jour.
+         * (Si M n'est pas multiple de x, le tout dernier element la declenche
+         * aussi : l'affichage final est ainsi toujours complet.) */
+        if (nb_depuis_maj >= X || nb_calcules == M) {
+            maj_demandee = 1;
+            pthread_cond_signal(&cond_maj);
+        }
+        pthread_mutex_unlock(&verrou);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/*                         Affichage (ncurses)                         */
+/* ------------------------------------------------------------------ */
+
+static int nb_chiffres(int v) {
+    int n = 1;
+    while (v >= 10) { v /= 10; ++n; }
+    return n;
+}
+
+/*
+ * Redessine toute l'interface a partir d'une copie `snap` du vecteur resultat.
+ * Les fenetres sont recreees a chaque appel avec des dimensions calculees a
+ * partir de M, N et de la taille courante du terminal : elles s'ajustent donc
+ * automatiquement a M, N et au redimensionnement du terminal.
+ */
+static void dessiner(const int *snap) {
+    int nb_affiches = 0;
+    for (int i = 0; i < M; ++i)
+        if (snap[i] != NON_CALCULE) ++nb_affiches;
+
+    /* Largeur d'une cellule du resultat : valeur max = 25*N, ou "-1" */
+    int rw = nb_chiffres(25 * N);
+    if (rw < 2) rw = 2;
+
+    int wm = 2 * N + 3;     /* fenetre matrice  : bordure + marge + N * (valeur + espace) */
+    int wv = 5;             /* fenetre vecteur  : bordure + " v " + bordure */
+    int wr = rw + 4;        /* fenetre resultat : bordure + marge + valeur + marge */
+    int hm = M + 2, hv = N + 2, hr = M + 2;
+    int hmax = hm > hv ? hm : hv;
+    int largeur = wm + ECART + wv + ECART + wr;
+    int hauteur = hmax + 4; /* titres au-dessus, statut en dessous */
+
+    erase();
+
+    if (COLS < largeur || LINES < hauteur) {
+        mvprintw(0, 0, "Terminal trop petit (%dx%d requis, %dx%d actuel)",
+                 largeur, hauteur, COLS, LINES);
+        wnoutrefresh(stdscr);
+        doupdate();
+        return;
+    }
+
+    int x0 = (COLS - largeur) / 2;
+    int y0 = (LINES - hauteur) / 2 + 1;   /* ligne de la bordure haute des fenetres */
+    int xm = x0;
+    int xv = xm + wm + ECART;
+    int xr = xv + wv + ECART;
+
+    /* Titres, operateurs et statut : ecrits sur stdscr */
+    mvprintw(y0 - 1, xm, "mat");
+    mvprintw(y0 - 1, xv, "vec");
+    mvprintw(y0 - 1, xr, "res");
+    mvprintw(y0 + hm / 2, xm + wm + 1, "x");
+    mvprintw(y0 + hm / 2, xv + wv + 1, "=");
+    mvprintw(y0 + hmax + 1, x0,
+             "Calcules : %d/%d | p = %d | x = %d | matrice %dx%d",
+             nb_affiches, M, P, X, M, N);
+    if (nb_affiches == M)
+        mvprintw(y0 + hmax + 2, x0, "Calcul termine - appuyez sur une touche pour quitter.");
+    wnoutrefresh(stdscr);
+
+    WINDOW *wmat = newwin(hm, wm, y0, xm);
+    WINDOW *wvec = newwin(hv, wv, y0, xv);
+    WINDOW *wres = newwin(hr, wr, y0, xr);
+    if (wmat == NULL || wvec == NULL || wres == NULL) {
+        if (wmat) delwin(wmat);
+        if (wvec) delwin(wvec);
+        if (wres) delwin(wres);
+        doupdate();
+        return;
+    }
+
+    box(wmat, 0, 0);
+    box(wvec, 0, 0);
+    box(wres, 0, 0);
+
+    for (int i = 0; i < M; ++i)
+        for (int j = 0; j < N; ++j)
+            mvwprintw(wmat, 1 + i, 1 + 2 * j, " %d", mat[i][j]);
+
+    for (int j = 0; j < N; ++j)
+        mvwprintw(wvec, 1 + j, 1, " %d ", vec[j]);
+
+    for (int i = 0; i < M; ++i) {
+        int calcule = snap[i] != NON_CALCULE;
+        if (has_colors()) wattron(wres, COLOR_PAIR(calcule ? 1 : 2));
+        mvwprintw(wres, 1 + i, 1, " %*d ", rw, snap[i]);
+        if (has_colors()) wattroff(wres, COLOR_PAIR(calcule ? 1 : 2));
+    }
+
+    wnoutrefresh(wmat);
+    wnoutrefresh(wvec);
+    wnoutrefresh(wres);
+    doupdate();
+
+    delwin(wmat);
+    delwin(wvec);
+    delwin(wres);
+}
+
+static int tout_calcule(const int *snap) {
+    for (int i = 0; i < M; ++i)
+        if (snap[i] == NON_CALCULE) return 0;
     return 1;
 }
 
-static int nombre_chiffres(int valeur) {
-    int chiffres = 1;
-    while (valeur >= 10) {
-        valeur /= 10;
-        ++chiffres;
+static void *thread_affichage(void *arg) {
+    (void)arg;
+    int *snap = malloc((size_t)M * sizeof(*snap));
+    if (snap == NULL) return NULL;
+    for (int i = 0; i < M; ++i) snap[i] = NON_CALCULE;
+
+    dessiner(snap);   /* etat initial : tout a -1 */
+
+    for (;;) {
+        struct timespec echeance;
+        clock_gettime(CLOCK_REALTIME, &echeance);
+        echeance.tv_nsec += 100 * 1000 * 1000;   /* reveil periodique : 100 ms */
+        if (echeance.tv_nsec >= 1000000000L) {
+            echeance.tv_nsec -= 1000000000L;
+            echeance.tv_sec += 1;
+        }
+
+        pthread_mutex_lock(&verrou);
+        while (!maj_demandee && !arret) {
+            if (pthread_cond_timedwait(&cond_maj, &verrou, &echeance) == ETIMEDOUT)
+                break;
+        }
+        int maj = maj_demandee;
+        int stop = arret;
+        if (maj) {
+            /* Copie rapide sous verrou, dessin hors verrou. */
+            memcpy(snap, vec_resultat, (size_t)M * sizeof(*snap));
+            nb_depuis_maj = 0;
+            maj_demandee = 0;
+        }
+        pthread_mutex_unlock(&verrou);
+
+        if (stop) break;
+
+        int redessiner = maj;
+        int ch;
+        while ((ch = getch()) != ERR)          /* non bloquant (nodelay) */
+            if (ch == KEY_RESIZE) redessiner = 1;
+
+        if (redessiner) dessiner(snap);
+        if (tout_calcule(snap)) break;
     }
-    return chiffres;
+
+    /* Fin : on attend une touche, en gerant le redimensionnement. */
+    if (tout_calcule(snap)) {
+        nodelay(stdscr, FALSE);
+        int ch;
+        while ((ch = getch()) == KEY_RESIZE)
+            dessiner(snap);
+    }
+
+    free(snap);
+    return NULL;
 }
 
-static void liberer_donnees(gsl_rng *generateur) {
-    free(mat);
-    free(mat_stockage);
+/* ------------------------------------------------------------------ */
+/*                                main                                 */
+/* ------------------------------------------------------------------ */
+
+static void liberer(void) {
     free(vec);
     free(vec_resultat);
-    free(instantanes);
-    if (generateur != NULL)
-        gsl_rng_free(generateur);
+    free(mat_stockage);
+    free(mat);
 }
 
-static int dessiner_resultat(const int *valeurs) {
-    if (werase(fenetre_resultat) == ERR ||
-        box(fenetre_resultat, 0, 0) == ERR ||
-        mvwprintw(fenetre_resultat, 0, 2, "Resultat") == ERR)
-        return 0;
-
-    for (int i = 0; i < m; ++i) {
-        if (mvwprintw(fenetre_resultat, i + 1, 1, "%d: %d", i, valeurs[i]) == ERR)
-            return 0;
-    }
-    return wnoutrefresh(fenetre_resultat) != ERR && doupdate() != ERR;
-}
-
-static int dessiner_donnees_fixes(void) {
-    if (werase(fenetre_matrice) == ERR ||
-        box(fenetre_matrice, 0, 0) == ERR ||
-        mvwprintw(fenetre_matrice, 0, 2, "Matrice") == ERR ||
-        werase(fenetre_vecteur) == ERR ||
-        box(fenetre_vecteur, 0, 0) == ERR ||
-        mvwprintw(fenetre_vecteur, 0, 2, "Vecteur") == ERR)
-        return 0;
-
-    for (int i = 0; i < m; ++i) {
-        for (int j = 0; j < n; ++j) {
-            if (mvwprintw(fenetre_matrice, i + 1, 1 + j * 4, "%3d", mat[i][j]) == ERR)
-                return 0;
-        }
-    }
-    for (int i = 0; i < n; ++i) {
-        if (mvwprintw(fenetre_vecteur, i + 1, 1, "%d: %d", i, vec[i]) == ERR)
-            return 0;
-    }
-
-    return wnoutrefresh(fenetre_matrice) != ERR &&
-           wnoutrefresh(fenetre_vecteur) != ERR &&
-           doupdate() != ERR;
-}
-
-static void *calcul_bloc(void *argument) {
-    DonneesThread *donnees = argument;
-    int fin = donnees->debut + donnees->taille;
-
-    pthread_mutex_lock(&mutex_etat);
-    while (!demarrer_calcul && !annuler_calcul)
-        pthread_cond_wait(&changement_etat, &mutex_etat);
-    if (annuler_calcul) {
-        pthread_mutex_unlock(&mutex_etat);
-        return NULL;
-    }
-    pthread_mutex_unlock(&mutex_etat);
-
-    for (int i = donnees->debut; i < fin; ++i) {
-        int resultat = 0;
-        for (int j = 0; j < n; ++j)
-            resultat += mat[i][j] * vec[j];
-
-        pthread_mutex_lock(&mutex_etat);
-        if (annuler_calcul) {
-            pthread_mutex_unlock(&mutex_etat);
-            return NULL;
-        }
-
-        vec_resultat[i] = resultat;
-        ++valeurs_calculees;
-        if (valeurs_calculees == prochain_seuil || valeurs_calculees == m) {
-            int demande = demandes_affichage++;
-            memcpy(instantanes + (size_t)demande * (size_t)m,
-                   vec_resultat, (size_t)m * sizeof(*vec_resultat));
-            prochain_seuil += intervalle_affichage;
-            if (prochain_seuil > m)
-                prochain_seuil = m;
-            pthread_cond_broadcast(&changement_etat);
-        }
-        pthread_mutex_unlock(&mutex_etat);
-    }
-    return NULL;
-}
-
-static void *thread_affichage(void *argument) {
-    (void)argument;
-    for (;;) {
-        pthread_mutex_lock(&mutex_etat);
-        while (affichages_effectues == demandes_affichage &&
-               valeurs_calculees < m && !annuler_calcul)
-            pthread_cond_wait(&changement_etat, &mutex_etat);
-
-        if (annuler_calcul ||
-            (affichages_effectues == demandes_affichage && valeurs_calculees == m)) {
-            pthread_mutex_unlock(&mutex_etat);
-            break;
-        }
-
-        int demande = affichages_effectues;
-        const int *instantane = instantanes + (size_t)demande * (size_t)m;
-        pthread_mutex_unlock(&mutex_etat);
-
-        if (!dessiner_resultat(instantane)) {
-            pthread_mutex_lock(&mutex_etat);
-            erreur_affichage = 1;
-            annuler_calcul = 1;
-            pthread_cond_broadcast(&changement_etat);
-            pthread_mutex_unlock(&mutex_etat);
-            break;
-        }
-
-        pthread_mutex_lock(&mutex_etat);
-        ++affichages_effectues;
-        pthread_cond_broadcast(&changement_etat);
-        pthread_mutex_unlock(&mutex_etat);
-    }
-    return NULL;
-}
-
-int main(int argc, char **argv) {
-    m = 6;
-    n = 6;
-    int p = 2;
-    intervalle_affichage = 1;
-
-    if (argc > 5 ||
-        (argc > 1 && !lire_entier_positif(argv[1], &m)) ||
-        (argc > 2 && !lire_entier_positif(argv[2], &n))) {
-        fprintf(stderr, "Usage: %s [m [n [p [x]]]]\n", argv[0]);
+int main(int argc, char *argv[]) {
+    if (argc != 1 && argc != 6) {
+        fprintf(stderr, "Usage : %s [M N p x delai_ms]\n", argv[0]);
         return EXIT_FAILURE;
     }
-    if (m < p)
-        p = m;
-    if ((argc > 3 && !lire_entier_positif(argv[3], &p)) ||
-        (argc > 4 && !lire_entier_positif(argv[4], &intervalle_affichage)) ||
-        p > m || intervalle_affichage > m) {
-        fprintf(stderr, "p et x doivent etre compris entre 1 et m.\n");
-        return EXIT_FAILURE;
+    if (argc == 6) {
+        M = atoi(argv[1]);
+        N = atoi(argv[2]);
+        P = atoi(argv[3]);
+        X = atoi(argv[4]);
+        DELAI_MS = atoi(argv[5]);
     }
-    if ((size_t)m > SIZE_MAX / (size_t)n / sizeof(*mat_stockage)) {
-        fprintf(stderr, "Dimensions trop grandes.\n");
-        return EXIT_FAILURE;
-    }
-    nombre_affichages = 1 + (m - 1) / intervalle_affichage;
-    if ((size_t)m > SIZE_MAX / (size_t)nombre_affichages / sizeof(*instantanes)) {
-        fprintf(stderr, "Trop d'instantanes pour ces dimensions et ce seuil.\n");
-        return EXIT_FAILURE;
-    }
-    instantanes = malloc((size_t)m * (size_t)nombre_affichages * sizeof(*instantanes));
-    if (instantanes == NULL) {
-        fprintf(stderr, "Impossible d'allouer les instantanes d'affichage.\n");
+    if (M <= 0 || N <= 0 || P <= 0 || P > M || X <= 0 || DELAI_MS < 0) {
+        fprintf(stderr, "Parametres invalides : M, N, x > 0 ; 1 <= p <= M ; delai >= 0.\n");
         return EXIT_FAILURE;
     }
 
+    /* ---- Initialisation des donnees ---- */
     gsl_rng_env_setup();
-    gsl_rng *generateur = gsl_rng_alloc(gsl_rng_default);
-    if (generateur == NULL) {
+    gsl_rng *r = gsl_rng_alloc(gsl_rng_default);
+    if (r == NULL) {
         fprintf(stderr, "Impossible d'allouer le generateur aleatoire.\n");
-        free(instantanes);
         return EXIT_FAILURE;
     }
-    gsl_rng_set(generateur, (unsigned long)time(NULL));
+    gsl_rng_set(r, (unsigned long)time(NULL));
 
-    mat = malloc((size_t)m * sizeof(*mat));
-    mat_stockage = malloc((size_t)m * (size_t)n * sizeof(*mat_stockage));
-    vec = malloc((size_t)n * sizeof(*vec));
-    vec_resultat = malloc((size_t)m * sizeof(*vec_resultat));
-    if (mat == NULL || mat_stockage == NULL || vec == NULL || vec_resultat == NULL) {
-        fprintf(stderr, "Impossible d'allouer les donnees de calcul.\n");
-        liberer_donnees(generateur);
+    mat_stockage = malloc((size_t)M * N * sizeof(int));
+    mat = malloc((size_t)M * sizeof(int *));
+    vec = malloc((size_t)N * sizeof(int));
+    vec_resultat = malloc((size_t)M * sizeof(int));
+    pthread_t *threads = malloc((size_t)P * sizeof(*threads));
+    ThreadData *data = malloc((size_t)P * sizeof(*data));
+    if (!mat_stockage || !mat || !vec || !vec_resultat || !threads || !data) {
+        fprintf(stderr, "Allocation memoire impossible.\n");
+        free(threads);
+        free(data);
+        liberer();
+        gsl_rng_free(r);
         return EXIT_FAILURE;
     }
 
-    for (int i = 0; i < m; ++i)
-        mat[i] = mat_stockage + (size_t)n * (size_t)i;
-    for (size_t i = 0; i < (size_t)m * (size_t)n; ++i)
-        mat_stockage[i] = (int)(gsl_rng_get(generateur) % 5) + 1;
-    for (int i = 0; i < n; ++i)
-        vec[i] = (int)(gsl_rng_get(generateur) % 5) + 1;
-    for (int i = 0; i < m; ++i)
-        vec_resultat[i] = -1;
+    for (int i = 0; i < M; ++i)
+        mat[i] = mat_stockage + (size_t)N * i;
+    for (int i = 0; i < M; ++i)
+        for (int j = 0; j < N; ++j)
+            mat[i][j] = (int)(gsl_rng_get(r) % 5) + 1;
+    for (int j = 0; j < N; ++j)
+        vec[j] = (int)(gsl_rng_get(r) % 5) + 1;
+    for (int i = 0; i < M; ++i)
+        vec_resultat[i] = NON_CALCULE;
+    gsl_rng_free(r);
 
-    if (initscr() == NULL) {
-        fprintf(stderr, "Impossible d'initialiser ncurses.\n");
-        liberer_donnees(generateur);
-        return EXIT_FAILURE;
-    }
+    /* ---- Initialisation de ncurses (thread principal, avant tout thread) ---- */
+    initscr();
     cbreak();
     noecho();
     curs_set(0);
-
-    int lignes_ecran;
-    int colonnes_ecran;
-    getmaxyx(stdscr, lignes_ecran, colonnes_ecran);
-    long long largeur_matrice_longue = 4LL * n + 2;
-    long long hauteur_matrice_longue = (long long)m + 2;
-    long long hauteur_vecteurs_longue = (long long)(m > n ? m : n) + 2;
-    if (largeur_matrice_longue > colonnes_ecran ||
-        hauteur_matrice_longue + hauteur_vecteurs_longue > lignes_ecran) {
-        endwin();
-        fprintf(stderr, "Terminal trop petit pour ces dimensions.\n");
-        liberer_donnees(generateur);
-        return EXIT_FAILURE;
+    keypad(stdscr, TRUE);
+    nodelay(stdscr, TRUE);
+    if (has_colors()) {
+        start_color();
+        use_default_colors();
+        init_pair(1, COLOR_GREEN, -1);   /* element calcule */
+        init_pair(2, COLOR_RED, -1);     /* -1 : pas encore calcule */
     }
 
-    int hauteur_matrice = (int)hauteur_matrice_longue;
-    int hauteur_vecteurs = (int)hauteur_vecteurs_longue;
-    int largeur_matrice = largeur_matrice_longue < 10
-                              ? 10 : (int)largeur_matrice_longue;
-    int largeur_vecteur = nombre_chiffres(m - 1) + nombre_chiffres(5) + 4;
-    if (largeur_vecteur < 12)
-        largeur_vecteur = 12;
-    long long maximum_resultat_long = 25LL * n;
-    if (maximum_resultat_long > INT_MAX) {
-        endwin();
-        fprintf(stderr, "Dimensions trop grandes pour le type de resultat.\n");
-        liberer_donnees(generateur);
-        return EXIT_FAILURE;
-    }
-    int maximum_resultat = (int)maximum_resultat_long;
-    int largeur_resultat = nombre_chiffres(m - 1) +
-                           (maximum_resultat < 10 ? 2 : nombre_chiffres(maximum_resultat)) + 5;
-    if (largeur_resultat < 16)
-        largeur_resultat = 16;
-
-    if (largeur_matrice > colonnes_ecran ||
-        largeur_vecteur + largeur_resultat > colonnes_ecran ||
-        (long long)hauteur_matrice + hauteur_vecteurs > lignes_ecran) {
-        endwin();
-        fprintf(stderr, "Terminal trop petit pour ces dimensions (%d lignes, %d colonnes requis au minimum).\n",
-                hauteur_matrice + hauteur_vecteurs,
-                largeur_matrice > largeur_vecteur + largeur_resultat
-                    ? largeur_matrice : largeur_vecteur + largeur_resultat);
-        liberer_donnees(generateur);
-        return EXIT_FAILURE;
-    }
-
-    fenetre_matrice = newwin(hauteur_matrice, largeur_matrice, 0, 0);
-    fenetre_vecteur = newwin(hauteur_vecteurs, largeur_vecteur, hauteur_matrice, 0);
-    fenetre_resultat = newwin(hauteur_vecteurs, largeur_resultat,
-                              hauteur_matrice, largeur_vecteur);
-    if (fenetre_matrice == NULL || fenetre_vecteur == NULL || fenetre_resultat == NULL ||
-        !dessiner_donnees_fixes() || !dessiner_resultat(vec_resultat)) {
-        if (fenetre_matrice != NULL)
-            delwin(fenetre_matrice);
-        if (fenetre_vecteur != NULL)
-            delwin(fenetre_vecteur);
-        if (fenetre_resultat != NULL)
-            delwin(fenetre_resultat);
-        endwin();
-        fprintf(stderr, "Impossible de creer ou dessiner les fenetres ncurses.\n");
-        liberer_donnees(generateur);
-        return EXIT_FAILURE;
-    }
-
-    pthread_t *threads = malloc((size_t)p * sizeof(*threads));
-    DonneesThread *donnees = malloc((size_t)p * sizeof(*donnees));
-    if (threads == NULL || donnees == NULL) {
-        delwin(fenetre_matrice);
-        delwin(fenetre_vecteur);
-        delwin(fenetre_resultat);
-        endwin();
-        fprintf(stderr, "Impossible d'allouer les donnees des threads.\n");
-        free(threads);
-        free(donnees);
-        liberer_donnees(generateur);
-        return EXIT_FAILURE;
-    }
-
-    prochain_seuil = intervalle_affichage;
-    pthread_t afficheur;
-    int erreur = pthread_create(&afficheur, NULL, thread_affichage, NULL);
+    /* ---- Lancement des threads ---- */
+    pthread_t th_affichage;
+    int erreur = pthread_create(&th_affichage, NULL, thread_affichage, NULL);
     if (erreur != 0) {
-        delwin(fenetre_matrice);
-        delwin(fenetre_vecteur);
-        delwin(fenetre_resultat);
         endwin();
         fprintf(stderr, "Impossible de creer le thread d'affichage (erreur %d).\n", erreur);
         free(threads);
-        free(donnees);
-        liberer_donnees(generateur);
+        free(data);
+        liberer();
         return EXIT_FAILURE;
     }
 
-    int base = m / p;
-    int reste = m % p;
-    int debut = 0;
     int threads_crees = 0;
-    for (int i = 0; i < p; ++i) {
-        donnees[i].debut = debut;
-        donnees[i].taille = base + (i < reste ? 1 : 0);
-        debut += donnees[i].taille;
-        erreur = pthread_create(&threads[i], NULL, calcul_bloc, &donnees[i]);
+    for (int i = 0; i < P; ++i) {
+        data[i].debut = (int)((long)i * M / P);
+        data[i].fin = (int)((long)(i + 1) * M / P);
+        erreur = pthread_create(&threads[i], NULL, calcul_bloc, &data[i]);
         if (erreur != 0) {
-            fprintf(stderr, "Impossible de creer le thread de calcul %d (erreur %d).\n", i, erreur);
+            pthread_mutex_lock(&verrou);
+            arret = 1;
+            pthread_cond_signal(&cond_maj);
+            pthread_mutex_unlock(&verrou);
             break;
         }
         ++threads_crees;
     }
 
-    if (threads_crees != p) {
-        pthread_mutex_lock(&mutex_etat);
-        annuler_calcul = 1;
-        pthread_cond_broadcast(&changement_etat);
-        pthread_mutex_unlock(&mutex_etat);
-    } else {
-        pthread_mutex_lock(&mutex_etat);
-        demarrer_calcul = 1;
-        pthread_cond_broadcast(&changement_etat);
-        pthread_mutex_unlock(&mutex_etat);
-    }
+    for (int i = 0; i < threads_crees; ++i)
+        pthread_join(threads[i], NULL);
+    pthread_join(th_affichage, NULL);
 
-    for (int i = 0; i < threads_crees; ++i) {
-        erreur = pthread_join(threads[i], NULL);
-        if (erreur != 0) {
-            fprintf(stderr, "Impossible de joindre le thread %d (erreur %d).\n", i, erreur);
-            return EXIT_FAILURE;
-        }
-    }
-    erreur = pthread_join(afficheur, NULL);
-    if (erreur != 0) {
-        fprintf(stderr, "Impossible de joindre le thread d'affichage (erreur %d).\n", erreur);
+    endwin();
+
+    if (threads_crees != P) {
+        fprintf(stderr, "Impossible de creer le thread de calcul %d (erreur %d).\n",
+                threads_crees, erreur);
+        free(threads);
+        free(data);
+        liberer();
         return EXIT_FAILURE;
     }
 
-    int calcul_complet = threads_crees == p && !erreur_affichage &&
-                        valeurs_calculees == m &&
-                        affichages_effectues == nombre_affichages;
-
-    /* Attendre que l'utilisateur appuie sur une touche */
-    if (calcul_complet) {
-        mvprintw(LINES - 1, 0, "Calcul termine. Appuyez sur une touche pour quitter.");
-        refresh();
-        getch();
-    }
-
-    delwin(fenetre_matrice);
-    delwin(fenetre_vecteur);
-    delwin(fenetre_resultat);
-    endwin();
-
-    if (erreur_affichage)
-        fprintf(stderr, "Erreur pendant l'actualisation de la fenetre ncurses.\n");
-    int resultat_verifie = calcul_complet;
-    for (int i = 0; resultat_verifie && i < m; ++i) {
+    /* ---- Verification sequentielle (apres fermeture de ncurses) ---- */
+    int resultat_verifie = 1;
+    for (int i = 0; i < M && resultat_verifie; ++i) {
         int attendu = 0;
-        for (int j = 0; j < n; ++j)
+        for (int j = 0; j < N; ++j)
             attendu += mat[i][j] * vec[j];
         if (vec_resultat[i] != attendu)
             resultat_verifie = 0;
     }
-    printf("Verification du resultat : %s\n",
-           resultat_verifie ? "reussie" : "echouee");
+    printf("Verification du resultat : %s\n", resultat_verifie ? "reussie" : "echouee");
 
     free(threads);
-    free(donnees);
-    liberer_donnees(generateur);
+    free(data);
+    liberer();
     return resultat_verifie ? EXIT_SUCCESS : EXIT_FAILURE;
 }
