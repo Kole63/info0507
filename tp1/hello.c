@@ -29,5 +29,8 @@ int main(int argc, char* argv[]) {
         k.indice = i;
         statut = pthread_create(&p[i], NULL, afficher, (void *)&k);
     }
+    for(int i = 0; i <= n; i++) {
+        pthread_join(p[i], NULL);
+    }
     return 0;
 }
