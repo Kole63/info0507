@@ -1,9 +1,8 @@
-#include "liste.h"
+#include "liste_t.h"
 #include <stdio.h>
 #include <stdlib.h>
-void initialiserCellule(Cellule *cellule, int alarme, int echeance) {
-    cellule->alarme = alarme;
-    cellule->echeance = echeance;
+void initialiserCellule(Cellule* cellule, int id_sommet) {
+    cellule->id_sommet = id_sommet;
     cellule->suivant = NULL;
     cellule->precedent = NULL;
 }
@@ -12,7 +11,9 @@ void initialiserListe(Liste *liste) {
     liste->tete = NULL;
 }
 
-void ajouterCellule(Liste *liste, Cellule *cellule) {
+void ajouterCellule(Liste *liste, int id_sommet) {
+    Cellule *cellule = malloc(sizeof(Cellule));
+    initialiserCellule(cellule, id_sommet);
     if (liste->tete == NULL) {
         liste->tete = cellule;
     } else {
@@ -34,10 +35,14 @@ void supprimerCellule(Liste *liste, Cellule *cellule) {
     }
 }
 
-void sonnerAlarmes(Liste *liste, Cellule *cellule) {
-    supprimerCellule(liste, cellule);
-    if (cellule->alarme) {
-        // Code pour sonner l'alarme
-        printf("Alarme %d sonne!\n", cellule->alarme);
+void detruireListe(Liste *liste) {
+    Cellule *cellule = liste->tete;
+    while (cellule != NULL) {
+        Cellule *suivant = cellule->suivant;
+        free(cellule);
+        cellule = suivant;
     }
+    liste->tete = NULL;
+
+    free(liste);
 }

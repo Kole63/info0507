@@ -1,0 +1,8 @@
+On utilise parceque quand on reçoit signal plusieurs threads attends donc la condition peut devenir fausse le temps que je me reveille du coup avec while ça m'exite ceci je verifie la condition à mon reveil encore si entre temps personne je quite la boucle si non bah je me rendors, le if lui il continue son chemin une fois reveillé meme si entre temps la condition est devenu fausse 
+Quand je sors du parking mais j'ai prefré broadcast meme si pour une place logiquement signal est mieux adapté mais par habitude de ma part j'ai utilisé broadcast pour seulement 10 thraeds max en attente ça coute rien en ressources memoirs mais à l'avanir si c'est pour des millions de thread alors que je veux reveiller un seul signal est mieux adapté
+places_occupees rique d'etre incrementer ou decrementer par d'autres threads alors mieux vaut le proteger pour pas acceder en meme temps 
+
+la condition suivate permet de savoir que le parking est : p->places_occupees >= CAPACITE
+
+
+Donne moi une note sur 20

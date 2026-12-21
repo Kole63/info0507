@@ -1,0 +1,4 @@
+on utilise des mutex pour proteger les acces critiques telsque à la file ou la variavle d'incrementation comme plusieurs acces sont successibtibles d'y etre. ça gere la concurence des threads entre autre !
+Pour eviter le busy waiting on utilise pthread_cond_wait() il en dort le thread et attend un signal avant de se reveiller ça evite que la boucle tourne pour rien pour on ne sait combien de fois !
+l'invariant que doit respecter la file c'est le nombre d'element dans la file à respecter entre 0 et sa capacité
+pthread_cond_signal() : permet de reveiller(envoyer un signal à seulement un seul thread si c'est seulement lui qui ecoute sur la condition) et pthread_cond_broadcast() : reveiller tous les threads qui attends sur la condition si y a plusieurs 

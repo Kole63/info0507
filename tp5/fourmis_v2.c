@@ -23,12 +23,13 @@ int nanosleep(const struct timespec *duration, struct timespec * rem);
 #define FOURMI					2
 #define DEPLACEMENT				3
 #define DESTRUCTION             4
+#define DIED  				    5
+#define END                     6
 #define MAX_FILE_DEFAUT 		1000		
 
-file *f;
-f = malloc(sizeof(file));
+file *f = NULL;
 size_t taille = (size_t)MAX_FILE_DEFAUT;
-initialiser_file(f, taille);
+bool add_fourmi = false;
 typedef struct {								/* Description d'une case sur la grille de simulation */
 	int element;								/* Ce qui est present sur la case : VIDE/OBSTACLE/FOURMI */
 	pthread_t *fourmi;							/* Identifiant du thread de la fourmi presente sur la case */
@@ -61,6 +62,7 @@ void ncurses_init() {
 void ncurses_stop() {
 	endwin();
 }
+
 
 void creer_fenetres() {	
 	fen_sim = newwin(NB_LIGNES_SIM, NB_COL_SIM, 0, 0);
@@ -111,17 +113,62 @@ void simulation_init() {
 }
 
 void* routine_affichage(void* arg) {
-	requete req = *(requete*) arg;
-
+	(void)arg;  // Supprimer l'avertissement de variable non utilisée
+	
 	while(true) {
-		if(req.type_req == DEPLACEMENT) {
-
-		} else if( req.type_req == OBSTACLE) {
-
+		pthread_mutex_lock(&f->mutex);
+		while (file_vide(*f)) {
+			pthread_cond_wait(&f->cond, &f->mutex);
+		}
+		requete req = defiler(f);   /* bloquant s'il n'y a rien */
+		pthread_mutex_unlock(&f->mutex);
+        if (req.type_req == DEPLACEMENT) {
+            pthread_mutex_lock(&mutex_ecran);
+            mvwaddch(fen_sim, req.c1.y, req.c1.x, ' ');
+            mvwaddch(fen_sim, req.c2.y, req.c2.x, '@');
+            wrefresh(fen_sim);
+            pthread_mutex_unlock(&mutex_ecran);
+        }else if( req.type_req == OBSTACLE) {
+			pthread_mutex_lock(&mutex_ecran);
+			mvwprintw(fen_sim, req.c1.y, req.c1.x, "#");
+			wprintw(fen_msg, "Ajout d'un obstacle a la position %d %d\n", req.c1.y, req.c1.x);
+			wrefresh(fen_sim);
+			wrefresh(fen_msg);
+			pthread_mutex_unlock(&mutex_ecran);
+		}else if ( req.type_req == DESTRUCTION) {
+			pthread_mutex_lock(&mutex_ecran);
+			mvwprintw(fen_sim, req.c1.y, req.c1.x, " ");
+			wprintw(fen_msg, "Destruction d'un element a la position %d %d\n", req.c1.y, req.c1.x);
+			wrefresh(fen_sim);
+			wrefresh(fen_msg);
+			pthread_mutex_unlock(&mutex_ecran);
 		} else if (req.type_req == FOURMI) {
-
-		} else if ( req.type_req == DESTRUCTION) {
-			
+			pthread_mutex_lock(&mutex_ecran);
+			mvwprintw(fen_sim, req.c1.y, req.c1.x, "@");
+			wprintw(fen_msg, "Ajout d'une fourmi a la position %d %d\n", req.c1.y, req.c1.x);
+			//affichage du nombre de fourmis
+			wprintw(fen_msg, "Nombre de fourmis : %d\n", nb_fourmis);
+			wrefresh(fen_sim);
+			wrefresh(fen_msg);
+			pthread_mutex_unlock(&mutex_ecran);
+		} else if (req.type_req == DIED) {
+			pthread_mutex_lock(&mutex_ecran);
+			wprintw(fen_msg, "AAAAAAHHHH JE MEURS (%d %d)\n", req.c1.y, req.c1.x);
+			wrefresh(fen_msg);
+			pthread_mutex_unlock(&mutex_ecran);
+		} else if (req.type_req == END) {
+			pthread_mutex_lock(&mutex_ecran);
+			//netoyyer tout dans sim et afficher un gros the end 
+			char the_end[255] = [
+				"##     ##    ##   #  #  #  #  ####  #  #  ####\n"
+				"##     ##   #  #  #  #  #  #  #     #  #  #   \n"
+				"#########  #    # #  #  #  #  ####  ####  ####\n"
+				"##     ##  ###### #  #  #  #  #	 #  #  #   \n"
+				"##     ##  #    #  ##    ##   ####  #  #  ####\n"
+				
+			]
+			pthread_mutex_unlock(&mutex_ecran);
+			break;
 		}
 	}
 
@@ -169,12 +216,42 @@ void *routine_fourmi(void *arg) {
 					grille[c.y][c.x].element = VIDE;
 					grille[c.y][c.x].fourmi = NULL;
 
-					/* Mise a jour de l'affichage */
-					pthread_mutex_lock(&mutex_ecran);
-					mvwaddch(fen_sim, c.y, c.x, ' ');
-					mvwaddch(fen_sim, y, x, '@');
-					wrefresh(fen_sim);
-					pthread_mutex_unlock(&mutex_ecran);
+					requete req;
+					req.type_req = DEPLACEMENT;
+					req.c1 = c;
+					req.c2 = (coord){.y = y, .x = x};
+					pthread_mutex_lock(&f->mutex);
+					enfiler(f, req); 
+					pthread_cond_signal(&f->cond);
+					pthread_mutex_unlock(&f->mutex);
+
+					deplace = 1;
+				} else if (grille[y][x].element == FOURMI) {
+					/* la victime s'arretera d'elle-meme : son pthread_t n'est plus compare a rien */
+					free(grille[y][x].fourmi);
+					grille[y][x].fourmi = grille[c.y][c.x].fourmi;   /* element reste FOURMI */
+					grille[c.y][c.x].fourmi = NULL;
+					grille[c.y][c.x].element = VIDE;
+					nb_fourmis--;                                    /* atomic_int */
+
+					requete req;
+					pthread_mutex_lock(&f->mutex);
+					req.type_req = DESTRUCTION;
+					req.c1 = (coord){.y = y, .x = x};
+					enfiler(f, req);
+					req.type_req = DEPLACEMENT;
+					req.c1 = c;
+					req.c2 = (coord){.y = y, .x = x};
+					enfiler(f, req);
+					pthread_cond_signal(&f->cond);
+					pthread_mutex_unlock(&f->mutex);
+					pthread_cancel(*grille[y][x].fourmi);  /* la victime s'arretera d'elle-meme */
+					req.type_req = DIED;
+					req.c1 = (coord){.y = y, .x = x};
+					pthread_mutex_lock(&f->mutex);
+					enfiler(f, req);
+					pthread_cond_signal(&f->cond);
+					pthread_mutex_unlock(&f->mutex);
 
 					deplace = 1;
 				}
@@ -196,6 +273,9 @@ void *routine_fourmi(void *arg) {
 	return NULL;
 }
 int main() {
+	f = malloc(sizeof(file));
+	initialiser_file(f, taille);
+
 	MEVENT event;
 	int ch, item_actif = OBSTACLE;
 	coord *c;
@@ -203,35 +283,46 @@ int main() {
 	ncurses_init();
 	simulation_init();
 	creer_fenetres();
-	
+	pthread_t th_affichage;
+	pthread_create(&th_affichage, NULL, routine_affichage, NULL);
+	pthread_detach(th_affichage);
+	pthread_mutex_lock(&mutex_ecran);
 	mvprintw(LINES - 1, 0, "Tapez F2 pour quitter");
 	wrefresh(stdscr);
+	pthread_mutex_unlock(&mutex_ecran);
 	while((ch = getch()) != KEY_F(2)) {
 		switch(ch) {
 			case KEY_MOUSE :
 				if (getmouse(&event) == OK) {
+					pthread_mutex_lock(&mutex_ecran);
 					wprintw(fen_msg, "Clic a la position %d %d de l'ecran\n", event.y, event.x);
 					wrefresh(fen_msg);
+					pthread_mutex_unlock(&mutex_ecran);
 					if (event.y == 17 && event.x >= 63 && event.x <= 80) {
 						item_actif = OBSTACLE;
+						pthread_mutex_lock(&mutex_ecran);
 						mvwprintw(fen_outils, 1, 1, "X");
 						mvwprintw(fen_outils, 2, 1, " ");
 						mvwprintw(fen_outils, 3, 1, " ");
 						wrefresh(fen_outils);
 						wprintw(fen_msg, "Outil obstacle active\n");
 						wrefresh(fen_msg);
+						pthread_mutex_unlock(&mutex_ecran);
 					}
 					else if (event.y == 18 && event.x >=63 && event.x <= 78) {
 						item_actif = FOURMI;
+						pthread_mutex_lock(&mutex_ecran);
 						mvwprintw(fen_outils, 1, 1, " ");
 						mvwprintw(fen_outils, 2, 1, "X");
 						mvwprintw(fen_outils, 3, 1, " ");
 						wrefresh(fen_outils);
 						wprintw(fen_msg, "Outil fourmi active\n");
 						wrefresh(fen_msg);
+						pthread_mutex_unlock(&mutex_ecran);
 					}
 					else if (event.y == 19 && event.x >=63 && event.x <= 77) {
 						item_actif = VIDE;
+						pthread_mutex_lock(&mutex_ecran);
 						mvwprintw(fen_outils, 1, 1, " ");
 						mvwprintw(fen_outils, 2, 1, " ");
 						mvwprintw(fen_outils, 3, 1, "X");
@@ -239,6 +330,7 @@ int main() {
 						wprintw(fen_msg, "Outil destruction active\n");
 
 						wrefresh(fen_msg);
+						pthread_mutex_unlock(&mutex_ecran);
 					}
 					else if (event.y > 0 && event.y < NB_LIGNES_SIM - 1 && event.x > 0 && event.x < NB_COL_SIM - 1) {
 						switch (item_actif) {
@@ -246,11 +338,14 @@ int main() {
 								pthread_mutex_lock(&grille[event.y][event.x].mutex);
 								if (grille[event.y][event.x].element == VIDE) {
 									grille[event.y][event.x].element = OBSTACLE;
-									mvwprintw(fen_sim, event.y, event.x, "#");
-									wprintw(fen_msg, "Ajout d'un obstacle a la position %d %d\n", event.y, event.x);
+									requete req;
+									req.type_req = OBSTACLE;
+									req.c1 = (coord){.y = event.y, .x = event.x};
+									pthread_mutex_lock(&f->mutex);
+									enfiler(f, req);
+									pthread_cond_signal(&f->cond);
+									pthread_mutex_unlock(&f->mutex);
 								}
-								wrefresh(fen_sim);
-								wrefresh(fen_msg);
 								pthread_mutex_unlock(&grille[event.y][event.x].mutex);
 								break;
 							case FOURMI :
@@ -263,13 +358,16 @@ int main() {
 									c->x = event.x;
 									pthread_create(grille[event.y][event.x].fourmi, NULL, routine_fourmi, c);
 									pthread_detach(*grille[event.y][event.x].fourmi);
-									mvwprintw(fen_sim, event.y, event.x, "@");
-									wprintw(fen_msg, "Ajout d'une fourmi a la position %d %d\n", event.y, event.x);
 									nb_fourmis++;
-									wprintw(fen_msg, "Nombre de fourmis : %d\n", nb_fourmis);
+									pthread_mutex_lock(&f->mutex);
+									requete req;
+									req.type_req = FOURMI;
+									req.c1 = (coord){.y = event.y, .x = event.x};
+									enfiler(f, req);
+									pthread_cond_signal(&f->cond);
+									pthread_mutex_unlock(&f->mutex);
+									add_fourmi = true;
 								}
-								wrefresh(fen_sim);
-								wrefresh(fen_msg);
 								pthread_mutex_unlock(&grille[event.y][event.x].mutex);
 								break;
 							case VIDE :
@@ -284,14 +382,15 @@ int main() {
 								if (grille[event.y][event.x].element != VIDE) {
 									grille[event.y][event.x].element = VIDE;
 
-									pthread_mutex_lock(&mutex_ecran);
-									mvwaddch(fen_sim, event.y, event.x, ' ');
-									wprintw(fen_msg, "Destruction a la position %d %d\n", event.y, event.x);
-									wrefresh(fen_sim);
-									wrefresh(fen_msg);
-									pthread_mutex_unlock(&mutex_ecran);
+									requete req;
+									req.type_req = DESTRUCTION;
+									req.c1 = (coord){.y = event.y, .x = event.x};
+									pthread_mutex_lock(&f->mutex);
+									enfiler(f, req);
+									pthread_cond_signal(&f->cond);
+									pthread_mutex_unlock(&f->mutex);
 								}
-
+								
 								pthread_mutex_unlock(&grille[event.y][event.x].mutex);
 								break;
 						}
